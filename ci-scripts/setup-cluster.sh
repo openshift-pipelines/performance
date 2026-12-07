@@ -605,6 +605,8 @@ fi
 
 # Install Tekton results from downstream/upstream
 if [ "$INSTALL_RESULTS" == "true" ]; then
+    results_api_loki_labels=""
+
     # Store temp artifacts for the setup
     TEMP_DIR_PATH=$(mktemp -d)
 
@@ -693,6 +695,11 @@ $CONDITIONAL_FIELDS
 EOF
 
       else
+        # Scope log reads when independent Loki stacks share a bucket.
+        results_loki_cluster_id=$(kubectl get clusterversion version -o jsonpath='{.spec.clusterID}')
+        [ -n "$results_loki_cluster_id" ] || fatal "Cannot scope Results log queries: cluster ID is empty"
+        results_api_loki_labels="log_type=application,openshift_cluster_id=$results_loki_cluster_id"
+
         # Create Namespace for installing openshift-logging
         cat <<EOF | oc apply -f -
 apiVersion: v1
@@ -867,7 +874,7 @@ spec:
           labelKeys:
           - log_type
           - kubernetes.namespace_name
-          - openshift_cluster_id
+          - openshift.cluster_id
       authentication:
         token:
           from: serviceAccount
@@ -1102,9 +1109,9 @@ EOF
         fatal "Unknown deployment type '$DEPLOYMENT_TYPE_RESULTS'"
     fi
 
-    # A fresh baseline keeps the Results API defaults. Tune only when requested.
+    # A fresh baseline keeps the Results API performance defaults unless requested.
     results_api_tuning_requested=false
-    if [ -n "$results_api_kube_api_qps" ] || [ -n "$results_api_kube_api_burst" ] || [ -n "$results_api_ha_replicas" ]; then
+    if [ -n "$results_api_kube_api_qps" ] || [ -n "$results_api_kube_api_burst" ] || [ -n "$results_api_ha_replicas" ] || [ -n "$results_api_loki_labels" ]; then
         results_api_tuning_requested=true
     fi
     if [ "$results_api_tuning_requested" == "true" ] || [ -n "$results_api_auth_disable" ]; then
@@ -1119,11 +1126,13 @@ EOF
             fi
             results_api_patch=$(kubectl get "$results_api_resource" -n "$TEKTON_RESULTS_NS" -o json | jq -c --argjson path "$results_api_deploy_path" \
                 --arg qps "$results_api_kube_api_qps" --arg burst "$results_api_kube_api_burst" \
-                --arg replicas "$results_api_ha_replicas" '
+                --arg replicas "$results_api_ha_replicas" \
+                --arg loki_labels "$results_api_loki_labels" '
                 (getpath($path).template.spec.containers // []) as $containers
                 | (if $replicas != "" then {replicas: ($replicas | tonumber)} else {} end) as $base
                 | [if $qps != "" then {name:"K8S_QPS",value:$qps} else empty end,
-                   if $burst != "" then {name:"K8S_BURST",value:$burst} else empty end] as $env
+                   if $burst != "" then {name:"K8S_BURST",value:$burst} else empty end,
+                   if $loki_labels != "" then {name:"LOGGING_PLUGIN_STATIC_LABELS",value:$loki_labels} else empty end] as $env
                 | ([$containers[] | select(.name == "api")][0] // {name:"api"}) as $api
                 | ($api + {env: ([$api.env[]? | select(.name as $name | all($env[]; .name != $name))] + $env)}) as $api
                 | (if ($env | length) > 0 then $base + {template:{spec:{containers:([$containers[] | select(.name != "api")] + [$api])}}} else $base end) as $spec
@@ -1148,19 +1157,21 @@ EOF
         for i in {1..60}; do
             if kubectl get deployment/tekton-results-api -n "$TEKTON_RESULTS_NS" -o json | \
                 jq -e --arg qps "$results_api_kube_api_qps" --arg burst "$results_api_kube_api_burst" \
-                    --arg replicas "$results_api_ha_replicas" --arg auth_disable "$results_api_auth_disable" '
+                    --arg replicas "$results_api_ha_replicas" --arg auth_disable "$results_api_auth_disable" \
+                    --arg loki_labels "$results_api_loki_labels" '
                     (.spec.replicas | tostring) as $have_replicas
                     | [.spec.template.spec.containers[] | select(.name == "api") | .env[]?] as $env
                     | ($replicas == "" or $have_replicas == $replicas)
                     and ($qps == "" or any($env[]; .name == "K8S_QPS" and .value == $qps))
                     and ($burst == "" or any($env[]; .name == "K8S_BURST" and .value == $burst))
-                    and ($auth_disable == "" or any($env[]; .name == "AUTH_DISABLE" and .value == $auth_disable))' >/dev/null 2>&1; then
+                    and ($auth_disable == "" or any($env[]; .name == "AUTH_DISABLE" and .value == $auth_disable))
+                    and ($loki_labels == "" or any($env[]; .name == "LOGGING_PLUGIN_STATIC_LABELS" and .value == $loki_labels))' >/dev/null 2>&1; then
                 results_api_applied=true
                 break
             fi
             sleep 2
         done
-        [ "$results_api_applied" == "true" ] || fatal "Results API Deployment did not receive the requested replicas/QPS/burst/authentication settings"
+        [ "$results_api_applied" == "true" ] || fatal "Results API Deployment did not receive the requested replicas/QPS/burst/authentication/log query settings"
         kubectl rollout status deployment/tekton-results-api -n "$TEKTON_RESULTS_NS" --timeout=300s
     fi
 
