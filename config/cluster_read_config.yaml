@@ -165,6 +165,16 @@
   'DEPLOYMENT_CHAINS_CONTROLLER_HA_REPLICAS',
   'DEPLOYMENT_RESOLVERS_HA_REPLICAS',
   'DEPLOYMENT_RESOLVERS_CACHE_MODE',
+  'DEPLOYMENT_RESULTS_API_AUTH_DISABLE',
+  'DEPLOYMENT_RESULTS_API_HA_REPLICAS',
+  'DEPLOYMENT_RESULTS_API_KUBE_API_QPS',
+  'DEPLOYMENT_RESULTS_API_KUBE_API_BURST',
+  'DEPLOYMENT_RESULTS_WATCHER_CONTROLLER_TYPE',
+  'DEPLOYMENT_RESULTS_WATCHER_DISABLE_STORING_INCOMPLETE_RUNS',
+  'DEPLOYMENT_RESULTS_WATCHER_HA_REPLICAS',
+  'DEPLOYMENT_RESULTS_WATCHER_KUBE_API_QPS',
+  'DEPLOYMENT_RESULTS_WATCHER_KUBE_API_BURST',
+  'DEPLOYMENT_RESULTS_WATCHER_THREADINESS',
   'HOSTNAME',
   'JOB_NAME',
   'OPENSHIFT_API',
@@ -178,9 +188,13 @@
   'REPO_NAME',
   'REPO_OWNER',
   'TEST_CONCURRENT',
+  'TEST_NAMESPACE',
   'TEST_SCENARIO',
   'TEST_TOTAL',
   'TEST_DO_CLEANUP',
+  'TOTAL_TIMEOUT',
+  'RUN_LOCUST',
+  'LOCUST_RUN_PHASE',
   'LOCUST_USERS',
   'LOCUST_WORKERS',
 ] %}
@@ -266,6 +280,57 @@
 {{ cluster_read_library.monitor_pod('openshift-pipelines', 'tekton-results-watcher', 15) }}
 {{ cluster_read_library.monitor_pod('tekton-pipelines', 'tekton-results-api', 15) }}
 {{ cluster_read_library.monitor_pod('tekton-pipelines', 'tekton-results-watcher', 15) }}
+
+{% if INSTALL_RESULTS | default('false') == 'true' %}
+{% set watcher_labels = 'namespace=~"openshift-pipelines|tekton-pipelines",pod=~"tekton-results-watcher-.+"' %}
+# Results uses watcher_* on OpenCensus and kn_* on OpenTelemetry for workqueues.
+- name: measurements.tekton-results-watcher.workqueue_depth
+  monitoring_query: |
+    sum(watcher_workqueue_depth{ {{ watcher_labels }} })
+    or sum(kn_workqueue_depth{ {{ watcher_labels }} })
+  monitoring_step: 15
+- name: measurements.tekton-results-watcher.busiest_pod_workqueue_depth
+  monitoring_query: |
+    max(sum by (namespace, pod) (watcher_workqueue_depth{ {{ watcher_labels }} }))
+    or max(sum by (namespace, pod) (kn_workqueue_depth{ {{ watcher_labels }} }))
+  monitoring_step: 15
+- name: measurements.tekton-results-watcher.workqueue_wait_p95_seconds
+  monitoring_query: |
+    (histogram_quantile(0.95, sum by (le) (rate(watcher_workqueue_queue_latency_seconds_bucket{ {{ watcher_labels }} }[2m]))) >= 0)
+    or (histogram_quantile(0.95, sum by (le) (rate(kn_workqueue_queue_duration_seconds_bucket{ {{ watcher_labels }} }[2m]))) >= 0)
+  monitoring_step: 15
+- name: measurements.tekton-results-watcher.workqueue_retries_per_second
+  monitoring_query: |
+    sum(rate(watcher_workqueue_retries_total{ {{ watcher_labels }} }[2m]))
+    or sum(rate(kn_workqueue_retries_total{ {{ watcher_labels }} }[2m]))
+  monitoring_step: 15
+- name: measurements.tekton-results-watcher.storage_latency_p95_seconds
+  monitoring_query: |
+    histogram_quantile(0.95, sum by (le) (rate(watcher_run_storage_latency_seconds_bucket{ {{ watcher_labels }} }[2m]))) >= 0
+  monitoring_step: 15
+{% endif %}
+
+{% if INSTALL_RESULTS | default('false') == 'true' %}
+{% set api_labels = 'namespace=~"openshift-pipelines|tekton-pipelines",pod=~"tekton-results-api-.+",grpc_service=~"tekton[.]results[.].+[.](Results|Logs)"' %}
+# gRPC metrics include Watcher writes and client reads that reach the interceptor.
+# Latency is available when the API exports its Prometheus histogram.
+{% for method in ['', 'CreateResult', 'UpdateResult', 'CreateRecord', 'UpdateRecord', 'GetRecord', 'ListRecords', 'GetLog'] %}
+{% set rpc_prefix = 'measurements.tekton-results-api.rpc' ~ ('.' ~ method ~ '.' if method else '_') %}
+{% set selector = api_labels ~ (',grpc_method="' ~ method ~ '"' if method else '') %}
+- name: {{ rpc_prefix }}completed_per_second
+  monitoring_query: sum(rate(grpc_server_handled_total{ {{ selector }} }[2m]))
+  monitoring_step: 15
+- name: {{ rpc_prefix }}non_ok_per_second
+  monitoring_query: |
+    sum(rate(grpc_server_handled_total{ {{ selector }},grpc_code!="OK" }[2m]))
+    or 0 * sum(rate(grpc_server_handled_total{ {{ selector }} }[2m]))
+  monitoring_step: 15
+- name: {{ rpc_prefix }}handling_p95_seconds
+  monitoring_query: |
+    histogram_quantile(0.95, sum by (le) (rate(grpc_server_handling_seconds_bucket{ {{ selector }} }[2m]))) >= 0
+  monitoring_step: 15
+{% endfor %}
+{% endif %}
 
 
 - name: results.locust_requests_fail_ratio
