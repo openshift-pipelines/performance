@@ -308,6 +308,38 @@ function oc_apply_manifest() {
     oc apply -f "scenario/$TEST_SCENARIO/${manifest}"
 }
 
+function concurrent_locust_cleanup() {
+    local status=$?
+    if [ -n "${CONCURRENT_LOCUST_PID:-}" ]; then
+        if jobs -pr | grep -qx "$CONCURRENT_LOCUST_PID"; then
+            kill "$CONCURRENT_LOCUST_PID" 2>/dev/null || true
+        fi
+        wait "$CONCURRENT_LOCUST_PID" 2>/dev/null || true
+    fi
+    return "$status"
+}
+
+function start_concurrent_locust() {
+    # Finish background cleanup before the outer CI process collects artifacts.
+    CONCURRENT_LOCUST_PREVIOUS_EXIT_TRAP=$(trap -p EXIT)
+    trap concurrent_locust_cleanup EXIT
+    python3 scenario/timebased-sign-pruner/concurrent-locust.py --parent-pid "$$" &
+    CONCURRENT_LOCUST_PID=$!
+    info "Concurrent Locust coordinator started (PID $CONCURRENT_LOCUST_PID)"
+}
+
+function finish_concurrent_locust() {
+    local status=0
+    wait "$CONCURRENT_LOCUST_PID" || status=$?
+    CONCURRENT_LOCUST_PID=""
+    python3 scenario/timebased-sign-pruner/concurrent-locust.py --verify-overlap || status=$?
+    trap - EXIT
+    if [ -n "$CONCURRENT_LOCUST_PREVIOUS_EXIT_TRAP" ]; then
+        eval "$CONCURRENT_LOCUST_PREVIOUS_EXIT_TRAP"
+    fi
+    return "$status"
+}
+
 function run_locust() {
     # Runs Locust API load test on cluster
     if [ "$RUN_LOCUST" == "true" ]; then
@@ -320,6 +352,7 @@ function run_locust() {
         export LOCUST_DURATION="$5"
         export LOCUST_WORKERS="$6"
         export LOCUST_EXTRA_CMD="$7"
+        export LOCUST_RUN_PHASE="${LOCUST_RUN_PHASE:-after-load}"
         export RESULTS_AUTH_ENABLED=false
         case "${DEPLOYMENT_RESULTS_API_AUTH_DISABLE:-}" in
             false) export RESULTS_AUTH_ENABLED=true ;;
@@ -329,17 +362,14 @@ function run_locust() {
 
         # Locust test
         local LOCUST_NAMESPACE=locust-operator
-        local LOCUST_OPERATOR_REPO=locust-k8s-operator
-        local LOCUST_OPERATOR=locust-operator
         local LOCUST_TEMPLATE="scenario/common/locust-test-template.yaml"
-        local LOCUST_LOG="locust-test.log"
+        local locust_log="${8:-locust-test.log}"
 
-        TMP_DIR=$(mktemp -d)
 
         info "Running Locust Scenario: ${SCENARIO}"
 
         # Cleanup locust jobs if it already exists
-        cleanup_locust "$SCENARIO"
+        cleanup_locust "$SCENARIO" || return $?
 
         # Create a ConfigMap from the scenario file FIRST (operator will check for it immediately)
         local locust_files=(--from-file="scenario/$TEST_SCENARIO/locust/${SCENARIO}.py")
@@ -349,38 +379,52 @@ function run_locust() {
         elif [ "$RESULTS_AUTH_ENABLED" == "true" ]; then
             fatal "Authenticated Results testing is unsupported by scenario $TEST_SCENARIO"
         fi
-        kubectl create --namespace "${LOCUST_NAMESPACE}" configmap locust."${SCENARIO}" "${locust_files[@]}" --dry-run=client -o yaml | kubectl apply --namespace "${LOCUST_NAMESPACE}" -f -
+        kubectl create --namespace "${LOCUST_NAMESPACE}" configmap locust."${SCENARIO}" "${locust_files[@]}" --dry-run=client -o yaml | kubectl apply --namespace "${LOCUST_NAMESPACE}" -f - || return $?
 
         # Apply locust test template with environment variable substitution
-        cat $LOCUST_TEMPLATE | envsubst | kubectl apply --namespace "${LOCUST_NAMESPACE}" -f -
+        cat $LOCUST_TEMPLATE | envsubst | kubectl apply --namespace "${LOCUST_NAMESPACE}" -f - || return $?
 
-        # Record test start time
-        date --utc -Ins > "${TMP_DIR}/benchmark-before"
-
-        # Timeout logic to wait for Locust master pod to start
-        timeout=$(date -d "680 seconds" "+%s")
-        while [ -z "$(kubectl get --namespace "${LOCUST_NAMESPACE}" pod -l "locust.io/test-run=${SCENARIO}-test,locust.io/component=master" -o name)" ]; do
-            if [ "$(date "+%s")" -gt "${timeout}" ]; then
-                echo "ERROR: Timeout waiting for locust master pod to start"
-                exit 1
-            else
-                echo "Waiting for locust master pod to start..."
-                sleep 5s
+        local master_selector="locust.io/test-run=${SCENARIO}-test,locust.io/component=master"
+        local master_wait_deadline=$((SECONDS + 680))
+        while [ -z "$(kubectl get pod -n "$LOCUST_NAMESPACE" -l "$master_selector" -o name)" ]; do
+            if ((SECONDS >= master_wait_deadline)); then
+                warning "Timed out waiting for the Locust master pod"
+                return 1
             fi
+            info "Waiting for the Locust master pod"
+            sleep 5
         done
-
-        # Wait for the Locust master pod to be ready
-        kubectl wait --namespace "${LOCUST_NAMESPACE}" --for=condition=Ready=true --timeout=5m $(kubectl get --namespace "${LOCUST_NAMESPACE}" pod -l "locust.io/test-run=${SCENARIO}-test,locust.io/component=master" -o name)
+        kubectl wait pod -n "$LOCUST_NAMESPACE" -l "$master_selector" \
+            --for=condition=Ready --timeout=5m || return $?
 
         # Get Locust master logs
         echo "Getting locust master log:"
-        kubectl logs --namespace "${LOCUST_NAMESPACE}" -f -l "locust.io/test-run=${SCENARIO}-test,locust.io/component=master" 2>&1 | tee -a $LOCUST_LOG
+        local locust_log_status=1
+        local locust_log_attempt
+        local locust_log_attempts=1
+        if [ "$LOCUST_RUN_PHASE" == "concurrent" ]; then
+            locust_log_attempts=3
+        fi
+        for ((locust_log_attempt=1; locust_log_attempt<=locust_log_attempts; locust_log_attempt++)); do
+            # Reconnect to the same test, replaying retained logs. The coordinator
+            # still requires a complete final summary; an interrupted stream is not a pass.
+            if kubectl logs --namespace "${LOCUST_NAMESPACE}" --tail=-1 -f -l "$master_selector" 2>&1 | tee -a "$locust_log"; then
+                locust_log_status=0
+                break
+            else
+                locust_log_status=$?
+            fi
+            if [ "$locust_log_attempt" -lt "$locust_log_attempts" ]; then
+                warning "Locust master log stream interrupted; reconnecting (attempt $((locust_log_attempt + 1))/$locust_log_attempts)"
+                sleep 2
+            fi
+        done
 
-        # Cleanup locust job after test end
-        cleanup_locust "$SCENARIO"
-
-        # Record test end time
-        date --utc -Ins > "${TMP_DIR}/benchmark-after"
+        # The concurrent coordinator verifies cleanup before the next iteration.
+        if [ "$LOCUST_RUN_PHASE" != "concurrent" ]; then
+            cleanup_locust "$SCENARIO" || return $?
+        fi
+        return "$locust_log_status"
 
     else 
         warning "RUN_LOCUST env variable is not set for Locust testing."
@@ -391,6 +435,6 @@ function cleanup_locust(){
     export SCENARIO="$1"
     local LOCUST_NAMESPACE=locust-operator
     info "Cleaning LocustTest ${SCENARIO}-test"
-    kubectl delete --ignore-not-found=true --namespace "${LOCUST_NAMESPACE}" LocustTest "${SCENARIO}-test"
-    kubectl delete --ignore-not-found=true --namespace "${LOCUST_NAMESPACE}" configmap locust."${SCENARIO}"
+    kubectl delete --ignore-not-found=true --namespace "${LOCUST_NAMESPACE}" LocustTest "${SCENARIO}-test" || return $?
+    kubectl delete --ignore-not-found=true --namespace "${LOCUST_NAMESPACE}" configmap locust."${SCENARIO}" || return $?
 }

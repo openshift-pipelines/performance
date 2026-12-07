@@ -73,3 +73,37 @@ enables API enforcement, including Kubernetes TokenReview and SubjectAccessRevie
 calls. API QPS/burst tuning therefore exercises that client.
 Leaving the switch unset preserves the previous setup behavior; `true` disables
 API authentication explicitly.
+
+### Repeated reads during ingestion
+
+Set `LOCUST_RUN_PHASE=concurrent` to cycle GetRecord, ListRecords, and GetLog
+during a time-based run. The default `after-load` mode runs the three endpoints
+after ingestion.
+
+```bash
+export RUN_LOCUST=true
+export LOCUST_RUN_PHASE=concurrent
+export TOTAL_TIMEOUT=3600
+```
+
+By default, reads start five minutes after the first PipelineRun and stop at
+least ten minutes before the end. Each iteration runs one endpoint for five
+minutes with 100 total users across five workers. Use the existing Locust load
+settings to change the duration, users, workers, or spawn rate. Set
+`LOCUST_START_DELAY` or `LOCUST_STOP_BEFORE_END` in seconds to adjust the read
+window. `LOCUST_WAIT_TIME` controls the separate settling period after ingestion.
+
+The coordinator reserves five minutes for startup and one minute for cleanup
+per iteration. A run must have room for all three endpoints. The last cycle
+can end early when another iteration would exceed the cutoff. Leave
+`LOCUST_SCENARIO` unset so the coordinator can select the endpoints.
+
+The benchmark checks each read window against observed PipelineRun creation
+times. It records how many PipelineRuns started during the window and the
+longest gap between starts. Failed or incomplete iterations keep their logs
+and available measurements. Cleanup verifies that the previous test's resources
+are gone before another iteration can start.
+
+Collection keeps the per-iteration logs under `locust-concurrent/` and stores
+the full summary in `locust-concurrent.json` and
+`benchmark-tekton.json` under `results.ResultsAPIConcurrent`.

@@ -22,6 +22,8 @@ tests/scaling-pipelines/pipelineruns.json
 tests/scaling-pipelines/pods.json
 tests/scaling-pipelines/taskruns.json
 tests/scaling-pipelines/locust-test.log
+tests/scaling-pipelines/locust-concurrent.json
+tests/scaling-pipelines/locust-concurrent/
 tests/scaling-pipelines/monitoring-collection-raw-data-dir/
 
 CLAUDE.md
