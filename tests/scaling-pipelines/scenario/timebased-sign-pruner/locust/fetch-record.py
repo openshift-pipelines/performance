@@ -14,27 +14,24 @@ class FetchRecordsTest(HttpUser):
         self.client.verify = False
         configure_results_auth(self.client)
 
-        # Extract UID and Path for a Record
-        records = self.client.get(
+        response = self.client.get(
             "/apis/results.tekton.dev/v1alpha2/parents/-/results/-/records",
-            name='fetch_id').json()['records']
-
-        self.record_id = None
-
-        # Look for TaskRun objects
-        # In v1.15 there exists additional category type - results.tekton.dev/v1alpha2.Log
-        # We are mainly interested to compare API performance for /record endpoint of specific type
-        for record in records:
-            if "data" in record and 'type' in record['data'] and (
-                record['data']['type'].endswith(".TaskRun")
-            ):
-                self.record_id = record['name']
-                break
+            name="fetch_id",
+            timeout=(10, 30),
+        )
+        response.raise_for_status()
+        for record in response.json().get("records") or []:
+            data = record.get("data") or {}
+            if record.get("name") and str(data.get("type", "")).endswith(".TaskRun"):
+                self.record_id = record["name"]
+                return
+        raise RuntimeError("No TaskRun record available for GetRecord")
 
     @task
     def get_record(self) -> None:
         """Get Record for a particular result"""
         self.client.get(
             f"/apis/results.tekton.dev/v1alpha2/parents/{self.record_id}",
-            name="/record"
+            name="/record",
+            timeout=(10, 30),
         )
