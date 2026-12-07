@@ -84,8 +84,20 @@ function chains_setup_tekton_tekton_() {
 
 function chains_start() {
     info "Enabling Chains"
-    cosign_generate_key_pair_secret   # it was removed when we disabled Chains
+    # Disabling Chains can remove signing-secrets. Recreate keys after enable,
+    # before waiting for pod readiness, then restart so every replica reloads them.
+    local chains_ready_timeout="${CHAINS_READY_TIMEOUT:-600s}"
     kubectl patch TektonConfig/config --type='merge' -p='{"spec":{"chain":{"disabled": false}}}'
+    wait_for_entity_by_selector 300 openshift-pipelines deployment app.kubernetes.io/name=controller,app.kubernetes.io/part-of=tekton-chains
+    cosign_generate_key_pair_secret
+    kubectl -n openshift-pipelines rollout restart deployment -l app.kubernetes.io/part-of=tekton-chains || \
+        kubectl -n openshift-pipelines delete pod -l app.kubernetes.io/part-of=tekton-chains --wait=false || true
+    kubectl -n openshift-pipelines rollout status deployment -l app.kubernetes.io/part-of=tekton-chains --timeout="$chains_ready_timeout" \
+        || oc -n openshift-pipelines wait --for=condition=ready --timeout="$chains_ready_timeout" pod -l app.kubernetes.io/part-of=tekton-chains \
+        || warning "Chains pods not fully ready after signing-secrets restart; secret is present, continuing"
+    kubectl -n openshift-pipelines get secret/signing-secrets >/dev/null \
+        || fatal "signing-secrets disappeared after Chains restart"
+    info "Chains enabled with signing-secrets present"
 }
 
 function chains_stop() {
