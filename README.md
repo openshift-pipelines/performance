@@ -44,6 +44,9 @@ Setup the OpenShift cluster (assuming `oc login ...` happened already):
     # export DEPLOYMENT_RESULTS_WATCHER_DISABLE_STORING_INCOMPLETE_RUNS="true"  # Disable storing incomplete runs (improves performance)
     # Results Watcher HA and StatefulSet settings are experimental; validate them against the installed Results/operator version.
 
+    # Optional Results API replica count (unset uses the deployment default)
+    # export DEPLOYMENT_RESULTS_API_HA_REPLICAS="5"
+
 
     # export DEPLOYMENT_VERSION="1.14"
     # export DEPLOYMENT_VERSION="1.13"
