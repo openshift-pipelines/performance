@@ -56,3 +56,20 @@ show changes to the finalizers, the `results.tekton.dev/stored` annotation, or
 the deletion state. Each entry includes the observation time, watch event type,
 and Kubernetes resource version. The existing `finalizers` field tracks Chains
 finalizers only.
+
+### Authenticated Results API tests
+
+Export `DEPLOYMENT_RESULTS_API_AUTH_DISABLE=false` for **both**
+`ci-scripts/setup-cluster.sh` and `ci-scripts/load-test.sh`. Setup enables Results
+API authentication and grants the `locust-operator:default` service account
+read access to records and logs across namespaces. The Locust
+operator uses this account for test pods; keep this namespace dedicated to the
+benchmark. No bearer token is written to environment variables, ConfigMaps, or
+artifacts. Locust reads its projected service-account token for each request so
+rotation is respected.
+
+Watcher authentication already uses its own service-account token. This switch
+enables API enforcement, including Kubernetes TokenReview and SubjectAccessReview
+calls. API QPS/burst tuning therefore exercises that client.
+Leaving the switch unset preserves the previous setup behavior; `true` disables
+API authentication explicitly.

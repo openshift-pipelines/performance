@@ -1,3 +1,4 @@
+from results_auth import configure_results_auth
 import urllib3
 from random import shuffle
 from datetime import datetime
@@ -13,6 +14,7 @@ class FetchResultLogTest(HttpUser):
     '''
     def on_start(self):
         self.client.verify = False
+        configure_results_auth(self.client)
 
         # Fetch all records and extract one id
         records = self.client.get(
