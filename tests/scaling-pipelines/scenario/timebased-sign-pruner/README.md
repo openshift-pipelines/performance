@@ -44,3 +44,15 @@ The following environment variables are available to set Locust Test parameters:
 - **LOCUST_EXTRA_CMD**: Additional Locust Command-line parameters.
 
 This scenario **supports** multi-namespace testing through *TEST_NAMESPACE* env variable.
+
+### Finalizer history
+
+Use `finalizer_history` in `benchmark-output.json` to see which finalizers were
+present when deletion started and whether Results had marked the run as stored.
+The benchmark records this automatically for each PipelineRun and TaskRun.
+
+The first entry shows the initial state observed by the benchmark. Later entries
+show changes to the finalizers, the `results.tekton.dev/stored` annotation, or
+the deletion state. Each entry includes the observation time, watch event type,
+and Kubernetes resource version. The existing `finalizers` field tracks Chains
+finalizers only.

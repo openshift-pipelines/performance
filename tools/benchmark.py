@@ -263,6 +263,34 @@ class TRsEventsWatcher(EventsWatcher):
         }
 
 
+def record_finalizer_history(event, run_data):
+    """Save the first observed state and any changes that follow."""
+    metadata = event["object"]["metadata"]
+    event_type = event["type"]
+    state = {
+        "finalizers": sorted(metadata.get("finalizers") or []),
+        "stored": (metadata.get("annotations") or {}).get("results.tekton.dev/stored"),
+        "deletionTimestamp": metadata.get("deletionTimestamp"),
+        "deleted": event_type == "DELETED",
+    }
+
+    history = run_data.setdefault("finalizer_history", [])
+    if history:
+        previous_entry = history[-1]
+        # Ignore event details so unrelated updates do not add history entries.
+        if all(previous_entry[key] == value for key, value in state.items()):
+            return
+
+    history.append(
+        {
+            **state,
+            "observed_at": now(),
+            "resourceVersion": metadata.get("resourceVersion"),
+            "event_type": event_type,
+        }
+    )
+
+
 def process_events_thread(watcher, data, lock):
     for event in watcher:
         if event is None:
@@ -282,6 +310,7 @@ def process_events_thread(watcher, data, lock):
             # Collect metadata and timestamps if we do not have it already
             for path in [
                 "object.metadata.namespace",
+                "object.metadata.uid",
                 "object.metadata.creationTimestamp",
                 "object.metadata.deletionTimestamp",
                 "object.status.startTime",
@@ -324,7 +353,7 @@ def process_events_thread(watcher, data, lock):
                         else:
                             data[e_name]["outcome"] = "unknown"
 
-            # Determine finalizers
+            # These legacy finalizer fields describe Chains only.
             # PRs: chains.tekton.dev/pipelinerun
             # TRs: chains.tekton.dev
             try:
@@ -342,6 +371,8 @@ def process_events_thread(watcher, data, lock):
                     data[e_name]["finalizers"] = True
                 else:
                     data[e_name]["finalizers"] = False
+
+            record_finalizer_history(event, data[e_name])
 
             # Determine signature
             try:
