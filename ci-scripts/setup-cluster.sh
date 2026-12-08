@@ -1163,12 +1163,31 @@ EOF
             fi
         fi
 
+        # Downstream configures authentication on the Results CR (auth_disable).
+        # Upstream sets AUTH_DISABLE on the API Deployment env. Do not require that
+        # env var when the CR is the source of truth.
+        results_api_auth_env=""
+        if [ "$DEPLOYMENT_TYPE_RESULTS" == "upstream" ]; then
+            results_api_auth_env="$results_api_auth_disable"
+        elif [ "$DEPLOYMENT_TYPE_RESULTS" == "downstream" ] && [ -n "$results_api_auth_disable" ]; then
+            if [ "$DEPLOYMENT_VERSION" == "1.15" ] || { [ "$DEPLOYMENT_VERSION" != "nightly" ] && [ "$DEPLOYMENT_VERSION" != "custom" ] && ! version_gte "$DEPLOYMENT_VERSION" "1.18"; }; then
+                results_api_auth_resource="TektonResult/result"
+                results_api_auth_jsonpath='{.spec.auth_disable}'
+            else
+                results_api_auth_resource="TektonConfig/config"
+                results_api_auth_jsonpath='{.spec.result.auth_disable}'
+            fi
+            results_api_auth_observed=$(kubectl get "$results_api_auth_resource" -n "$TEKTON_RESULTS_NS" -o "jsonpath=$results_api_auth_jsonpath")
+            [ "$results_api_auth_observed" == "$results_api_auth_disable" ] \
+                || fatal "Results CR $results_api_auth_resource auth_disable=$results_api_auth_observed, expected $results_api_auth_disable"
+        fi
+
         # Wait for the Deployment to reflect the requested replicas / env.
         results_api_applied=false
         for i in {1..60}; do
             if kubectl get deployment/tekton-results-api -n "$TEKTON_RESULTS_NS" -o json | \
                 jq -e --arg qps "$results_api_kube_api_qps" --arg burst "$results_api_kube_api_burst" \
-                    --arg replicas "$results_api_ha_replicas" --arg auth_disable "$results_api_auth_disable" \
+                    --arg replicas "$results_api_ha_replicas" --arg auth_disable "$results_api_auth_env" \
                     --arg loki_labels "$results_api_loki_labels" '
                     (.spec.replicas | tostring) as $have_replicas
                     | [.spec.template.spec.containers[] | select(.name == "api") | .env[]?] as $env
