@@ -108,9 +108,16 @@ case "$DEPLOYMENT_RESULTS_WATCHER_CONTROLLER_TYPE" in
     *) fatal "DEPLOYMENT_RESULTS_WATCHER_CONTROLLER_TYPE must be deployments or statefulSets (got: $DEPLOYMENT_RESULTS_WATCHER_CONTROLLER_TYPE)" ;;
 esac
 
-# Empty means the Results API keeps its product default (QPS 5, burst 10).
+# Empty means the Results API keeps its product default (QPS 5, burst 10, replicas 1).
 results_api_kube_api_qps="${DEPLOYMENT_RESULTS_API_KUBE_API_QPS:-}"
 results_api_kube_api_burst="${DEPLOYMENT_RESULTS_API_KUBE_API_BURST:-}"
+results_api_ha_replicas="${DEPLOYMENT_RESULTS_API_HA_REPLICAS:-}"
+# Empty preserves the existing downstream auth-disabled setup and upstream defaults.
+results_api_auth_disable="${DEPLOYMENT_RESULTS_API_AUTH_DISABLE:-}"
+case "$results_api_auth_disable" in
+    ""|true|false) ;;
+    *) fatal "DEPLOYMENT_RESULTS_API_AUTH_DISABLE must be true or false" ;;
+esac
 if [ "$INSTALL_RESULTS" == "true" ] && [ -n "${DEPLOYMENT_RESULTS_API_DISABLE_STORING_INCOMPLETE_RUNS:-}" ]; then
     fatal "DEPLOYMENT_RESULTS_API_DISABLE_STORING_INCOMPLETE_RUNS is a watcher setting; use DEPLOYMENT_RESULTS_WATCHER_DISABLE_STORING_INCOMPLETE_RUNS"
 fi
@@ -119,6 +126,9 @@ if [ -n "$results_api_kube_api_qps" ] && ! [[ "$results_api_kube_api_qps" =~ ^[1
 fi
 if [ -n "$results_api_kube_api_burst" ] && ! [[ "$results_api_kube_api_burst" =~ ^[1-9][0-9]*$ ]]; then
     fatal "DEPLOYMENT_RESULTS_API_KUBE_API_BURST must be a positive integer (got: $results_api_kube_api_burst)"
+fi
+if [ -n "$results_api_ha_replicas" ] && ! [[ "$results_api_ha_replicas" =~ ^[1-9][0-9]*$ ]]; then
+    fatal "DEPLOYMENT_RESULTS_API_HA_REPLICAS must be a positive integer (got: $results_api_ha_replicas)"
 fi
 
 OCP_VERSION="${OCP_VERSION:-$(oc get clusterversion version -o jsonpath='{.status.desired.version}'|cut -d. -f1,2)}"
@@ -595,6 +605,8 @@ fi
 
 # Install Tekton results from downstream/upstream
 if [ "$INSTALL_RESULTS" == "true" ]; then
+    results_api_loki_labels=""
+
     # Store temp artifacts for the setup
     TEMP_DIR_PATH=$(mktemp -d)
 
@@ -675,7 +687,7 @@ spec:
 $CONDITIONAL_FIELDS
     logs_path: /logs
     logs_buffer_size: 2097152
-    auth_disable: true
+    auth_disable: ${results_api_auth_disable:-true}
     tls_hostname_override: tekton-results-api-service.$TEKTON_RESULTS_NS.svc.cluster.local
     db_enable_auto_migration: true
     server_port: 8080
@@ -683,6 +695,16 @@ $CONDITIONAL_FIELDS
 EOF
 
       else
+        LOKI_QUERIER_REPLICAS="${LOKI_QUERIER_REPLICAS:-1}"
+        if ! [[ "$LOKI_QUERIER_REPLICAS" =~ ^[1-9][0-9]*$ ]]; then
+            fatal "LOKI_QUERIER_REPLICAS must be a positive integer (got: $LOKI_QUERIER_REPLICAS)"
+        fi
+
+        # Scope log reads when independent Loki stacks share a bucket.
+        results_loki_cluster_id=$(kubectl get clusterversion version -o jsonpath='{.spec.clusterID}')
+        [ -n "$results_loki_cluster_id" ] || fatal "Cannot scope Results log queries: cluster ID is empty"
+        results_api_loki_labels="log_type=application,openshift_cluster_id=$results_loki_cluster_id"
+
         # Create Namespace for installing openshift-logging
         cat <<EOF | oc apply -f -
 apiVersion: v1
@@ -716,20 +738,15 @@ metadata:
   name: cluster-logging
   namespace: openshift-operators-redhat
 EOF
-        # Prefer defaultChannel, then stable, then alpha, then first available (alpha may be removed in newer OCP)
-        LOKI_MANIFEST=$(oc get packagemanifest loki-operator -o json 2>/dev/null)
-        LOKI_CHANNEL=$(echo "$LOKI_MANIFEST" | jq -r '
-          .status.defaultChannel //
-          (.status.channels[] | select(.name == "stable") | .name) //
-          (.status.channels[] | select(.name == "alpha") | .name) //
-          (.status.channels[0].name) //
-          empty')
-        LOKI_SOURCE=$(echo "$LOKI_MANIFEST" | jq -r '.status.catalogSource')
-        if [[ -z "$LOKI_CHANNEL" ]]; then
-          echo "ERROR: Could not determine channel for loki-operator. Available channels: $(echo "$LOKI_MANIFEST" | jq -r '.status.channels[].name' | tr '\n' ' ' || echo 'none')"
-          exit 1
+        if ! loki_default_channel=$(oc -n openshift-marketplace get packagemanifests \
+            --selector=catalog=redhat-operators --field-selector=metadata.name=loki-operator -o json |
+            jq -er '
+                .items[] | select(.status.catalogSource == "redhat-operators")
+                | .status.defaultChannel | strings | select(length > 0)
+            '); then
+            fatal "Could not determine the default Loki Operator channel in catalog redhat-operators"
         fi
-        info "Using loki-operator channel: $LOKI_CHANNEL from source: $LOKI_SOURCE"
+        info "Using loki-operator channel: $loki_default_channel from source: redhat-operators"
 
         # Create Subscription for installing Loki Operator
         oc apply -f - <<EOF
@@ -739,11 +756,10 @@ metadata:
   name: loki-operator
   namespace: openshift-operators-redhat
 spec:
-  channel: $LOKI_CHANNEL
+  channel: $loki_default_channel
   name: loki-operator
-  source: $LOKI_SOURCE
+  source: redhat-operators
   sourceNamespace: openshift-marketplace
-
 EOF
 
         echo "Checking for InstallPlan..."
@@ -756,6 +772,7 @@ EOF
 
         wait_for_entity_by_selector 300 openshift-operators-redhat pod name=loki-operator-controller-manager
         kubectl -n openshift-operators-redhat wait --for=condition=ready --timeout=300s pod -l name=loki-operator-controller-manager
+        info "Installed Loki Operator CSV: $(oc -n openshift-operators-redhat get subscription loki-operator -o jsonpath='{.status.installedCSV}')"
 
         # Create OperatorGroup for installing openshift-logging
         cat <<EOF | oc apply -f -
@@ -814,6 +831,9 @@ spec:
   managementState: Managed
   replicationFactor: 1
   size: $LOKI_STACK_SIZE
+  template:
+    querier:
+      replicas: $LOKI_QUERIER_REPLICAS
   storage:
     schemas:
     - effectiveDate: "2023-10-15"
@@ -825,6 +845,14 @@ spec:
   tenants:
     mode: openshift-logging
 EOF
+
+        if [ "$LOKI_QUERIER_REPLICAS" != "1" ]; then
+            info "Waiting for $LOKI_QUERIER_REPLICAS Loki querier replicas"
+            wait_for_entity_by_selector 300 openshift-logging deployment app.kubernetes.io/component=querier 1
+            kubectl -n openshift-logging wait deployment/logging-loki-querier \
+                --for="jsonpath={.spec.replicas}=$LOKI_QUERIER_REPLICAS" --timeout=300s
+            kubectl -n openshift-logging rollout status deployment/logging-loki-querier --timeout=300s
+        fi
 
         # Installing OpenShift Logging
         # Create Service Account and give it permission required.
@@ -857,7 +885,7 @@ spec:
           labelKeys:
           - log_type
           - kubernetes.namespace_name
-          - openshift_cluster_id
+          - openshift.cluster_id
       authentication:
         token:
           from: serviceAccount
@@ -884,7 +912,19 @@ EOF
           # Starting 1.18, Results is installed as part of Operator
           # https://docs.redhat.com/en/documentation/red_hat_openshift_pipelines/1.18/html/release_notes/op-release-notes#tekton-results-new-features-1-18_op-release-notes
           info "Enabling Tekton-Result in Tekton Operator"
-          kubectl patch TektonConfig/config --type merge --patch '{"spec":{"result":{"disabled":false,"auth_disable":true,"loki_stack_name":"logging-loki","loki_stack_namespace":"openshift-logging"}}}'
+          kubectl patch TektonConfig/config --type merge --patch "$(jq -cn --argjson disabled "${results_api_auth_disable:-true}" '{spec:{result:{disabled:false,auth_disable:$disabled,loki_stack_name:"logging-loki",loki_stack_namespace:"openshift-logging"}}}')"
+
+          # Wait for the default Results install to finish before Watcher HA / statefulSets
+          # patches. Applying those while InstallerSets are still converging races the
+          # operator (SAs missing → FailedCreate, Deployments torn down, API never Ready).
+          info "Waiting for baseline Tekton Results before Watcher HA/STS configuration"
+          wait_for_ready_pods 300 "$TEKTON_RESULTS_NS" app.kubernetes.io/name=tekton-results-api 1
+          wait_for_ready_pods 300 "$TEKTON_RESULTS_NS" app.kubernetes.io/name=tekton-results-watcher 1
+          for sa in tekton-results-api tekton-results-watcher; do
+              if ! kubectl -n "$TEKTON_RESULTS_NS" get "sa/$sa" >/dev/null 2>&1; then
+                  fatal "Baseline Results install missing ServiceAccount $sa"
+              fi
+          done
 
           info "Configure Results Watcher performance: ${DEPLOYMENT_RESULTS_WATCHER_HA_REPLICAS:-no HA}, type=$DEPLOYMENT_RESULTS_WATCHER_CONTROLLER_TYPE"
           results_watcher_performance_options=""
@@ -991,7 +1031,7 @@ kind: TektonResult
 metadata:
     name: result
 spec:
-  auth_disable: true
+  auth_disable: ${results_api_auth_disable:-true}
   targetNamespace: openshift-pipelines
   loki_stack_name: logging-loki
   loki_stack_namespace: openshift-logging
@@ -1014,7 +1054,7 @@ kind: TektonResult
 metadata:
     name: result
 spec:
-  auth_disable: true
+  auth_disable: ${results_api_auth_disable:-true}
   targetNamespace: openshift-pipelines
   loki_stack_name: logging-loki
   loki_stack_namespace: openshift-logging
@@ -1025,9 +1065,10 @@ EOF
 
         fi
 
-        # Wait for tekton-results resources to start
-        wait_for_entity_by_selector 300 $TEKTON_RESULTS_NS pod app.kubernetes.io/name=tekton-results-api
-        wait_for_entity_by_selector 300 $TEKTON_RESULTS_NS pod app.kubernetes.io/name=tekton-results-watcher
+        # Wait for tekton-results resources after enable + any Watcher HA/STS patches
+        results_watcher_expected_replicas="${DEPLOYMENT_RESULTS_WATCHER_HA_REPLICAS:-1}"
+        wait_for_ready_pods 300 $TEKTON_RESULTS_NS app.kubernetes.io/name=tekton-results-api 1
+        wait_for_ready_pods 300 $TEKTON_RESULTS_NS app.kubernetes.io/name=tekton-results-watcher "$results_watcher_expected_replicas"
 
         # Setup route to access Results-API endpoint
         # TODO: Should test this with CI setup and also should evaluate how encryption works
@@ -1079,44 +1120,88 @@ EOF
         fatal "Unknown deployment type '$DEPLOYMENT_TYPE_RESULTS'"
     fi
 
-    # A fresh baseline keeps the Results API defaults. Tune only when requested.
-    if [ -n "$results_api_kube_api_qps" ] || [ -n "$results_api_kube_api_burst" ]; then
-        if [ "$DEPLOYMENT_TYPE_RESULTS" == "downstream" ]; then
+    # A fresh baseline keeps the Results API performance defaults unless requested.
+    results_api_tuning_requested=false
+    if [ -n "$results_api_kube_api_qps" ] || [ -n "$results_api_kube_api_burst" ] || [ -n "$results_api_ha_replicas" ] || [ -n "$results_api_loki_labels" ]; then
+        results_api_tuning_requested=true
+    fi
+    if [ "$results_api_tuning_requested" == "true" ] || [ -n "$results_api_auth_disable" ]; then
+        info "Configure Results API: replicas=${results_api_ha_replicas:-default}, QPS=${results_api_kube_api_qps:-default}, burst=${results_api_kube_api_burst:-default}, AUTH_DISABLE=${results_api_auth_disable:-unchanged}"
+        if [ "$DEPLOYMENT_TYPE_RESULTS" == "downstream" ] && [ "$results_api_tuning_requested" == "true" ]; then
             if [ "$DEPLOYMENT_VERSION" == "1.15" ] || { [ "$DEPLOYMENT_VERSION" != "nightly" ] && [ "$DEPLOYMENT_VERSION" != "custom" ] && ! version_gte "$DEPLOYMENT_VERSION" "1.18"; }; then
                 results_api_resource="TektonResult/result"
-                results_api_path='["spec","options","deployments","tekton-results-api","spec","template","spec","containers"]'
+                results_api_deploy_path='["spec","options","deployments","tekton-results-api","spec"]'
             else
                 results_api_resource="TektonConfig/config"
-                results_api_path='["spec","result","options","deployments","tekton-results-api","spec","template","spec","containers"]'
+                results_api_deploy_path='["spec","result","options","deployments","tekton-results-api","spec"]'
             fi
-            results_api_patch=$(jq -cn --argjson path "$results_api_path" \
-                --arg qps "$results_api_kube_api_qps" --arg burst "$results_api_kube_api_burst" '
-                [if $qps != "" then {name:"K8S_QPS",value:$qps} else empty end,
-                 if $burst != "" then {name:"K8S_BURST",value:$burst} else empty end] as $env
-                | setpath($path; [{name:"api",env:$env}])')
+            results_api_patch=$(kubectl get "$results_api_resource" -n "$TEKTON_RESULTS_NS" -o json | jq -c --argjson path "$results_api_deploy_path" \
+                --arg qps "$results_api_kube_api_qps" --arg burst "$results_api_kube_api_burst" \
+                --arg replicas "$results_api_ha_replicas" \
+                --arg loki_labels "$results_api_loki_labels" '
+                (getpath($path).template.spec.containers // []) as $containers
+                | (if $replicas != "" then {replicas: ($replicas | tonumber)} else {} end) as $base
+                | [if $qps != "" then {name:"K8S_QPS",value:$qps} else empty end,
+                   if $burst != "" then {name:"K8S_BURST",value:$burst} else empty end,
+                   if $loki_labels != "" then {name:"LOGGING_PLUGIN_STATIC_LABELS",value:$loki_labels} else empty end] as $env
+                | ([$containers[] | select(.name == "api")][0] // {name:"api"}) as $api
+                | ($api + {env: ([$api.env[]? | select(.name as $name | all($env[]; .name != $name))] + $env)}) as $api
+                | (if ($env | length) > 0 then $base + {template:{spec:{containers:([$containers[] | select(.name != "api")] + [$api])}}} else $base end) as $spec
+                | {} | setpath($path; $spec)')
             kubectl patch "$results_api_resource" -n "$TEKTON_RESULTS_NS" --type merge --patch "$results_api_patch"
-        else
+        elif [ "$DEPLOYMENT_TYPE_RESULTS" == "upstream" ]; then
             # The upstream release manifest has no operator CR.
-            results_api_env_args=()
-            [ -z "$results_api_kube_api_qps" ] || results_api_env_args+=("K8S_QPS=$results_api_kube_api_qps")
-            [ -z "$results_api_kube_api_burst" ] || results_api_env_args+=("K8S_BURST=$results_api_kube_api_burst")
-            kubectl set env deployment/tekton-results-api -n "$TEKTON_RESULTS_NS" --containers=api "${results_api_env_args[@]}"
+            if [ -n "$results_api_ha_replicas" ]; then
+                kubectl scale deployment/tekton-results-api -n "$TEKTON_RESULTS_NS" --replicas="$results_api_ha_replicas"
+            fi
+            if [ -n "$results_api_kube_api_qps" ] || [ -n "$results_api_kube_api_burst" ] || [ -n "$results_api_auth_disable" ]; then
+                results_api_env_args=()
+                [ -z "$results_api_auth_disable" ] || results_api_env_args+=("AUTH_DISABLE=$results_api_auth_disable")
+                [ -z "$results_api_kube_api_qps" ] || results_api_env_args+=("K8S_QPS=$results_api_kube_api_qps")
+                [ -z "$results_api_kube_api_burst" ] || results_api_env_args+=("K8S_BURST=$results_api_kube_api_burst")
+                kubectl set env deployment/tekton-results-api -n "$TEKTON_RESULTS_NS" --containers=api "${results_api_env_args[@]}"
+            fi
         fi
 
-        # Wait for the Deployment template to contain the requested values.
-        results_api_env_applied=false
+        # Downstream configures authentication on the Results CR (auth_disable).
+        # Upstream sets AUTH_DISABLE on the API Deployment env. Do not require that
+        # env var when the CR is the source of truth.
+        results_api_auth_env=""
+        if [ "$DEPLOYMENT_TYPE_RESULTS" == "upstream" ]; then
+            results_api_auth_env="$results_api_auth_disable"
+        elif [ "$DEPLOYMENT_TYPE_RESULTS" == "downstream" ] && [ -n "$results_api_auth_disable" ]; then
+            if [ "$DEPLOYMENT_VERSION" == "1.15" ] || { [ "$DEPLOYMENT_VERSION" != "nightly" ] && [ "$DEPLOYMENT_VERSION" != "custom" ] && ! version_gte "$DEPLOYMENT_VERSION" "1.18"; }; then
+                results_api_auth_resource="TektonResult/result"
+                results_api_auth_jsonpath='{.spec.auth_disable}'
+            else
+                results_api_auth_resource="TektonConfig/config"
+                results_api_auth_jsonpath='{.spec.result.auth_disable}'
+            fi
+            results_api_auth_observed=$(kubectl get "$results_api_auth_resource" -n "$TEKTON_RESULTS_NS" -o "jsonpath=$results_api_auth_jsonpath")
+            [ "$results_api_auth_observed" == "$results_api_auth_disable" ] \
+                || fatal "Results CR $results_api_auth_resource auth_disable=$results_api_auth_observed, expected $results_api_auth_disable"
+        fi
+
+        # Wait for the Deployment to reflect the requested replicas / env.
+        results_api_applied=false
         for i in {1..60}; do
             if kubectl get deployment/tekton-results-api -n "$TEKTON_RESULTS_NS" -o json | \
-                jq -e --arg qps "$results_api_kube_api_qps" --arg burst "$results_api_kube_api_burst" '
-                    [.spec.template.spec.containers[] | select(.name == "api") | .env[]?] as $env
-                    | ($qps == "" or any($env[]; .name == "K8S_QPS" and .value == $qps))
-                    and ($burst == "" or any($env[]; .name == "K8S_BURST" and .value == $burst))' >/dev/null 2>&1; then
-                results_api_env_applied=true
+                jq -e --arg qps "$results_api_kube_api_qps" --arg burst "$results_api_kube_api_burst" \
+                    --arg replicas "$results_api_ha_replicas" --arg auth_disable "$results_api_auth_env" \
+                    --arg loki_labels "$results_api_loki_labels" '
+                    (.spec.replicas | tostring) as $have_replicas
+                    | [.spec.template.spec.containers[] | select(.name == "api") | .env[]?] as $env
+                    | ($replicas == "" or $have_replicas == $replicas)
+                    and ($qps == "" or any($env[]; .name == "K8S_QPS" and .value == $qps))
+                    and ($burst == "" or any($env[]; .name == "K8S_BURST" and .value == $burst))
+                    and ($auth_disable == "" or any($env[]; .name == "AUTH_DISABLE" and .value == $auth_disable))
+                    and ($loki_labels == "" or any($env[]; .name == "LOGGING_PLUGIN_STATIC_LABELS" and .value == $loki_labels))' >/dev/null 2>&1; then
+                results_api_applied=true
                 break
             fi
             sleep 2
         done
-        [ "$results_api_env_applied" == "true" ] || fatal "Results API Deployment did not receive the requested K8S_QPS/K8S_BURST settings"
+        [ "$results_api_applied" == "true" ] || fatal "Results API Deployment did not receive the requested replicas/QPS/burst/authentication/log query settings"
         kubectl rollout status deployment/tekton-results-api -n "$TEKTON_RESULTS_NS" --timeout=300s
     fi
 
@@ -1127,6 +1212,37 @@ fi
 if [ "$RUN_LOCUST" == "true" ]; then
     # Create namespace if not exists
     oc get ns "${LOCUST_NAMESPACE}" >/dev/null 2>&1 || oc create ns "${LOCUST_NAMESPACE}"
+
+    if [ "$results_api_auth_disable" == "false" ]; then
+        # Locust operator 0.1.6 uses the namespace default service account for test pods.
+        # Grant only the permissions used by GetRecord, ListRecords, and GetLog.
+        cat <<EOF | kubectl apply -f -
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: performance-results-reader
+rules:
+- apiGroups: ["results.tekton.dev"]
+  resources: ["records"]
+  verbs: ["get", "list"]
+- apiGroups: ["results.tekton.dev"]
+  resources: ["logs"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: performance-locust-results-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: performance-results-reader
+subjects:
+- kind: ServiceAccount
+  name: default
+  namespace: ${LOCUST_NAMESPACE}
+EOF
+    fi
 
     # Add official Locust operator Helm repo
     if ! helm repo list | grep -q "^${LOCUST_OPERATOR_REPO}[[:space:]]"; then

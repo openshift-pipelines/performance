@@ -1,5 +1,15 @@
 source scenario/common/lib.sh
 
+LOCUST_RUN_PHASE=${LOCUST_RUN_PHASE:-after-load}
+case "$LOCUST_RUN_PHASE" in
+    after-load) ;;
+    concurrent)
+        export LOCUST_RUN_PHASE TEST_SCENARIO TEST_NAMESPACE
+        python3 "scenario/$TEST_SCENARIO/concurrent-locust.py" --validate
+        ;;
+    *) fatal "LOCUST_RUN_PHASE must be after-load or concurrent" ;;
+esac
+
 # Test Scenario specific env variables
 TEST_BIGBANG_MULTI_STEP__TASK_COUNT="${TEST_BIGBANG_MULTI_STEP__TASK_COUNT:-5}"
 TEST_BIGBANG_MULTI_STEP__STEP_COUNT="${TEST_BIGBANG_MULTI_STEP__STEP_COUNT:-10}"
@@ -47,3 +57,7 @@ else
 fi
 
 create_pipeline_from_j2_template pipeline.yaml.j2 "task_count=${TEST_BIGBANG_MULTI_STEP__TASK_COUNT}, step_count=${TEST_BIGBANG_MULTI_STEP__STEP_COUNT}, line_count=${TEST_BIGBANG_MULTI_STEP__LINE_COUNT}"
+
+if [ "$LOCUST_RUN_PHASE" == concurrent ]; then
+    start_concurrent_locust
+fi
