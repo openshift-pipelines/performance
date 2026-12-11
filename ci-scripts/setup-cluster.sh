@@ -741,10 +741,14 @@ EOF
         if ! loki_default_channel=$(oc -n openshift-marketplace get packagemanifests \
             --selector=catalog=redhat-operators --field-selector=metadata.name=loki-operator -o json |
             jq -er '
-                .items[] | select(.status.catalogSource == "redhat-operators")
-                | .status.defaultChannel | strings | select(length > 0)
-            '); then
-            fatal "Could not determine the default Loki Operator channel in catalog redhat-operators"
+                [.items[] | select(.status.catalogSource == "redhat-operators")][0] as $m
+                | ($m.status.defaultChannel // ""),
+                  ([$m.status.channels[]? | select(.name == "stable") | .name][0] // ""),
+                  ([$m.status.channels[]? | select(.name == "alpha") | .name][0] // ""),
+                  ($m.status.channels[0].name // "")
+                | select(length > 0)
+            ' | head -n1); then
+            fatal "Could not determine a Loki Operator channel in catalog redhat-operators"
         fi
         info "Using loki-operator channel: $loki_default_channel from source: redhat-operators"
 
