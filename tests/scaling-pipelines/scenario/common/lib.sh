@@ -90,11 +90,14 @@ function chains_start() {
     kubectl patch TektonConfig/config --type='merge' -p='{"spec":{"chain":{"disabled": false}}}'
     wait_for_entity_by_selector 300 openshift-pipelines deployment app.kubernetes.io/name=controller,app.kubernetes.io/part-of=tekton-chains
     cosign_generate_key_pair_secret
-    kubectl -n openshift-pipelines rollout restart deployment -l app.kubernetes.io/part-of=tekton-chains || \
+    if kubectl -n openshift-pipelines rollout restart deployment -l app.kubernetes.io/part-of=tekton-chains; then
+        kubectl -n openshift-pipelines rollout status deployment -l app.kubernetes.io/part-of=tekton-chains --timeout="$chains_ready_timeout" \
+            || warning "Chains pods not fully ready after signing-secrets restart; secret is present, continuing"
+    else
         kubectl -n openshift-pipelines delete pod -l app.kubernetes.io/part-of=tekton-chains --wait=false || true
-    kubectl -n openshift-pipelines rollout status deployment -l app.kubernetes.io/part-of=tekton-chains --timeout="$chains_ready_timeout" \
-        || oc -n openshift-pipelines wait --for=condition=ready --timeout="$chains_ready_timeout" pod -l app.kubernetes.io/part-of=tekton-chains \
-        || warning "Chains pods not fully ready after signing-secrets restart; secret is present, continuing"
+        oc -n openshift-pipelines wait --for=condition=ready --timeout="$chains_ready_timeout" pod -l app.kubernetes.io/part-of=tekton-chains \
+            || warning "Chains pods not fully ready after signing-secrets restart; secret is present, continuing"
+    fi
     kubectl -n openshift-pipelines get secret/signing-secrets >/dev/null \
         || fatal "signing-secrets disappeared after Chains restart"
     info "Chains enabled with signing-secrets present"
