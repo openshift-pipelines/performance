@@ -86,9 +86,53 @@
     sum(kn_workqueue_depth{container='tekton-pipelines-controller'})
   monitoring_step: 15
 
+# Chains workqueue metrics use kn_* on OpenTelemetry and watcher_* on OpenCensus.
+{% set chains_labels = "container='tekton-chains-controller'" %}
 - name: measurements.tekton_tekton_chains_controller_workqueue_depth
-  monitoring_query: sum(watcher_workqueue_depth{container='tekton-chains-controller'})
+  monitoring_query: |
+    sum(kn_workqueue_depth{ {{ chains_labels }} })
+    or sum(watcher_workqueue_depth{ {{ chains_labels }} })
   monitoring_step: 15
+
+- name: measurements.tekton-chains-controller.busiest_pod_workqueue_depth
+  monitoring_query: |
+    max(sum by (namespace, pod) (kn_workqueue_depth{ {{ chains_labels }} }))
+    or max(sum by (namespace, pod) (watcher_workqueue_depth{ {{ chains_labels }} }))
+  monitoring_step: 15
+
+- name: measurements.tekton-chains-controller.workqueue_wait_p95_seconds
+  monitoring_query: |
+    (histogram_quantile(0.95, sum by (le) (rate(kn_workqueue_queue_duration_seconds_bucket{ {{ chains_labels }} }[2m]))) >= 0)
+    or (histogram_quantile(0.95, sum by (le) (rate(watcher_workqueue_queue_latency_seconds_bucket{ {{ chains_labels }} }[2m]))) >= 0)
+  monitoring_step: 15
+
+- name: measurements.tekton-chains-controller.workqueue_processing_p95_seconds
+  monitoring_query: |
+    (histogram_quantile(0.95, sum by (le) (rate(kn_workqueue_process_duration_seconds_bucket{ {{ chains_labels }} }[2m]))) >= 0)
+    or (histogram_quantile(0.95, sum by (le) (rate(watcher_workqueue_work_duration_seconds_bucket{ {{ chains_labels }} }[2m]))) >= 0)
+  monitoring_step: 15
+
+- name: measurements.tekton-chains-controller.workqueue_adds_per_second
+  monitoring_query: |
+    sum(rate(kn_workqueue_adds_total{ {{ chains_labels }} }[2m]))
+    or sum(rate(watcher_workqueue_adds_total{ {{ chains_labels }} }[2m]))
+  monitoring_step: 15
+
+- name: measurements.tekton-chains-controller.workqueue_retries_per_second
+  monitoring_query: |
+    sum(rate(kn_workqueue_retries_total{ {{ chains_labels }} }[2m]))
+    or sum(rate(watcher_workqueue_retries_total{ {{ chains_labels }} }[2m]))
+  monitoring_step: 15
+
+# Chains attestation rates. Marked signed counts runs, while signature creation
+# and storage count individual operations. Apply rate before summing HA replicas.
+{% for run_kind in ['pipelinerun', 'taskrun'] %}
+{% for event in ['marked_signed', 'sign_created', 'payload_stored', 'signing_failures'] %}
+- name: measurements.tekton-chains-controller.{{ run_kind }}_{{ event }}_per_second
+  monitoring_query: sum(rate(watcher_{{ run_kind }}_{{ event }}_total{ {{ chains_labels }} }[2m]))
+  monitoring_step: 15
+{% endfor %}
+{% endfor %}
 
 ###- name: measurements.pipelinerun_duration_scheduled_seconds
 ###  monitoring_query: sum(pipelinerun_duration_scheduled_seconds_sum / pipelinerun_duration_scheduled_seconds_count)
