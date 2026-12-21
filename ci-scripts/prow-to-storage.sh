@@ -17,7 +17,7 @@ PROW_LOGS_URL="${PROW_GCSWEB_HOST%/}/gcs/test-platform-results-public/logs"
 DRY_RUN="${DRY_RUN:-false}"
 
 _MIN_VER=22
-_MAX_VER=24
+_MAX_VER=25
 
 _PIPELINES_SUFFIXES=("" "-ha-10" "-ha-10-state" "-qbt" "-ha-10-qbt")
 _CHAINS_SUFFIXES=("" "-ha-10" "-qbt" "-ha-10-qbt")
@@ -140,10 +140,10 @@ process_prow_jobs() {
 
 # ── Job Registration ──────────────────────────────────────────────────────────
 #
-# Pipelines:  nightly + 1.{22..24}, each × 5 variants
-# Chains:     nightly + 1.{22..24}, each × 4 variants (no statefulSets)
-# Results:    nightly + 1.{22..24}, no variants
-# Resolvers:  nightly + 1.{22..24}, each × 3 types (gr, br, cr) × standard + HA-10; cluster-resolver also has HA-10-cache
+# Pipelines:  nightly + 1.{22..25}, each × 5 variants
+# Chains:     nightly + 1.{22..25}, each × 4 variants (no statefulSets)
+# Results:    nightly + 1.{22..25}, no variants
+# Resolvers:  nightly + 1.{22..25}, each × 3 types (gr, br, cr) × standard + HA-10; cluster-resolver also has HA-10-cache
 
 PROW_JOBS=()
 register_prow_jobs "max-concurrency-downstream-" ""             "pipelines1-" $_MIN_VER $_MAX_VER "${_PIPELINES_SUFFIXES[@]}"
