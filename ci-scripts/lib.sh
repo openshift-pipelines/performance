@@ -260,21 +260,59 @@ capture_ha_qbt_config() {
         --arg qps "${DEPLOYMENT_PIPELINES_KUBE_API_QPS:-${DEPLOYMENT_CHAINS_KUBE_API_QPS:-}}" \
         --arg burst "${DEPLOYMENT_PIPELINES_KUBE_API_BURST:-${DEPLOYMENT_CHAINS_KUBE_API_BURST:-}}" \
         --arg threads "${DEPLOYMENT_PIPELINES_THREADS_PER_CONTROLLER:-${DEPLOYMENT_CHAINS_THREADS_PER_CONTROLLER:-}}" \
+        --arg install_results "${INSTALL_RESULTS:-false}" \
+        --arg watcher_replicas "${DEPLOYMENT_RESULTS_WATCHER_HA_REPLICAS:-0}" \
+        --arg watcher_type "${DEPLOYMENT_RESULTS_WATCHER_CONTROLLER_TYPE:-deployments}" \
+        --arg watcher_qps "${DEPLOYMENT_RESULTS_WATCHER_KUBE_API_QPS:-}" \
+        --arg watcher_burst "${DEPLOYMENT_RESULTS_WATCHER_KUBE_API_BURST:-}" \
+        --arg watcher_threads "${DEPLOYMENT_RESULTS_WATCHER_THREADINESS:-}" \
+        --arg api_replicas "${DEPLOYMENT_RESULTS_API_HA_REPLICAS:-0}" \
+        --arg api_qps "${DEPLOYMENT_RESULTS_API_KUBE_API_QPS:-}" \
+        --arg api_burst "${DEPLOYMENT_RESULTS_API_KUBE_API_BURST:-}" \
         --arg resolver_cache_mode "${DEPLOYMENT_RESOLVERS_CACHE_MODE:-}" \
         --arg ocp_version "${OCP_VERSION:-$(oc get clusterversion version -o jsonpath='{.status.desired.version}' 2>/dev/null | cut -d. -f1,2)}" \
-        '.deployment.ha_config = {
-            ha_enabled: (($ha_replicas | tonumber) > 0),
-            ha_replicas: ($ha_replicas | tonumber),
-            controller_type: $controller_type
-        } |
-        .deployment.qbt_config = {
-            qbt_enabled: ($qps != "" or $burst != "" or $threads != ""),
-            kube_api_qps: (if $qps != "" then ($qps | tonumber) else null end),
-            kube_api_burst: (if $burst != "" then ($burst | tonumber) else null end),
-            threads_per_controller: (if $threads != "" then ($threads | tonumber) else null end)
-        } |
-        .deployment.resolver_cache_mode = (if $resolver_cache_mode == "" then null else $resolver_cache_mode end) |
-        .deployment.ocp_version = (if $ocp_version != "" then $ocp_version else null end)' > "${output_file}.tmp" && mv "${output_file}.tmp" "$output_file"
+        'def number_or_null: if . == "" then null else tonumber end;
+        def component_config($replicas; $type; $qps; $burst; $threads):
+            ($replicas | tonumber) as $replica_count |
+            {
+                ha_config: {
+                    ha_enabled: ($replica_count > 0),
+                    ha_replicas: $replica_count,
+                    controller_type: $type
+                },
+                qbt_config: {
+                    qbt_enabled: ($qps != "" or $burst != "" or $threads != ""),
+                    kube_api_qps: ($qps | number_or_null),
+                    kube_api_burst: ($burst | number_or_null),
+                    threads_per_controller: ($threads | number_or_null)
+                }
+            };
+        .deployment += (
+            if $install_results == "true" then
+                {
+                    watcher: component_config($watcher_replicas; $watcher_type; $watcher_qps; $watcher_burst; $watcher_threads),
+                    # The API server is always a Deployment and has no
+                    # threadiness setting, so drop the key rather than store null.
+                    api: (component_config($api_replicas; "deployments"; $api_qps; $api_burst; "")
+                          | del(.qbt_config.threads_per_controller))
+                } as $results |
+                {
+                    results_config: $results,
+                    ha_config: {
+                        ha_enabled: ($results.watcher.ha_config.ha_enabled or $results.api.ha_config.ha_enabled),
+                        controller_type: $watcher_type
+                    },
+                    qbt_config: {
+                        qbt_enabled: ($results.watcher.qbt_config.qbt_enabled or $results.api.qbt_config.qbt_enabled)
+                    }
+                }
+            else
+                component_config($ha_replicas; $controller_type; $qps; $burst; $threads)
+            end + {
+                resolver_cache_mode: (if $resolver_cache_mode == "" then null else $resolver_cache_mode end),
+                ocp_version: (if $ocp_version == "" then null else $ocp_version end)
+            }
+        )' > "${output_file}.tmp" && mv "${output_file}.tmp" "$output_file"
 
     info "HA, QBT and Resolver configuration collected"
 }
@@ -284,7 +322,6 @@ capture_scenario_name() {
 
     info "Generating scenario descriptive name"
 
-    local controller_label
     local base_name
     if [[ "${TEST_SCENARIO:-}" == *signing* ]]; then
         base_name="Chains controller signing performance"
@@ -294,8 +331,7 @@ capture_scenario_name() {
         base_name="Pipelines controller with rising concurrency"
     fi
 
-    local scenario_name
-    scenario_name=$(jq -n \
+    (cat "$output_file" 2>/dev/null || echo "{}") | jq \
         --arg base "$base_name" \
         --arg ha_replicas "${DEPLOYMENT_PIPELINES_CONTROLLER_HA_REPLICAS:-${DEPLOYMENT_CHAINS_CONTROLLER_HA_REPLICAS:-${DEPLOYMENT_RESOLVERS_HA_REPLICAS:-0}}}" \
         --arg controller_type "${DEPLOYMENT_PIPELINES_CONTROLLER_TYPE:-deployments}" \
@@ -303,20 +339,23 @@ capture_scenario_name() {
         --arg burst "${DEPLOYMENT_PIPELINES_KUBE_API_BURST:-${DEPLOYMENT_CHAINS_KUBE_API_BURST:-}}" \
         --arg threads "${DEPLOYMENT_PIPELINES_THREADS_PER_CONTROLLER:-${DEPLOYMENT_CHAINS_THREADS_PER_CONTROLLER:-}}" \
         --arg resolver_cache_mode "${DEPLOYMENT_RESOLVERS_CACHE_MODE:-}" \
-        -r '
-        [] |
-        if ($ha_replicas | tonumber) > 0 then . + ["HA=\($ha_replicas)"] else . end |
-        if $controller_type == "statefulsets" then . + ["statefulsets"] else . end |
-        if ($qps != "" or $burst != "" or $threads != "") then . + ["QBT"] else . end |
-        if $resolver_cache_mode != "" then . + ["cache=\($resolver_cache_mode)"] else . end |
-        if length > 0 then "\($base) with \(join(" ")) setup" else $base end
-        ')
-
-    # Add scenario name to JSON
-    (cat "$output_file" 2>/dev/null || echo "{}") | jq \
-        --arg scenario_name "$scenario_name" \
-        '.metadata.scenario_name = $scenario_name' \
-        > "${output_file}.tmp" && mv "${output_file}.tmp" "$output_file"
-
-    info "Scenario name: $scenario_name"
+        '(.deployment.results_config != null) as $is_results |
+        (if $is_results then "Tekton Results performance" else $base end) as $name |
+        (if $is_results then
+            [
+                if .deployment.ha_config.ha_enabled then "HA" else empty end,
+                if .deployment.qbt_config.qbt_enabled then "QBT" else empty end
+            ]
+        else
+            [
+                if ($ha_replicas | tonumber) > 0 then "HA=\($ha_replicas)" else empty end,
+                if $controller_type == "statefulsets" then "statefulsets" else empty end,
+                if ($qps != "" or $burst != "" or $threads != "") then "QBT" else empty end,
+                if $resolver_cache_mode != "" then "cache=\($resolver_cache_mode)" else empty end
+            ]
+        end) as $settings |
+        .metadata.scenario_name = (
+            if ($settings | length) > 0 then "\($name) with \($settings | join(" ")) setup" else $name end
+        )' > "${output_file}.tmp" && mv "${output_file}.tmp" "$output_file" &&
+        info "Scenario name: $(jq -r '.metadata.scenario_name' "$output_file")"
 }

@@ -35,6 +35,9 @@ CONFIG_BY_TEST_ID = {
     430: "chains/ha_qbt.yaml",
     437: "resolvers/standard.yaml",
     438: "resolvers/ha.yaml",
+    439: "results/standard.yaml",
+    440: "results/standard.yaml",
+    441: "results/standard.yaml",
 }
 
 

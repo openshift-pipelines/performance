@@ -92,6 +92,94 @@
       ]
     },
     {
+      "name": "__deployment_resultsConfig_api_haEnabled",
+      "extractors": [
+        {
+          "jsonpath": "$.deployment.results_config.api.ha_config.ha_enabled"
+        }
+      ]
+    },
+    {
+      "name": "__deployment_resultsConfig_api_haReplicas",
+      "extractors": [
+        {
+          "jsonpath": "$.deployment.results_config.api.ha_config.ha_replicas"
+        }
+      ]
+    },
+    {
+      "name": "__deployment_resultsConfig_api_kubeApiBurst",
+      "extractors": [
+        {
+          "jsonpath": "$.deployment.results_config.api.qbt_config.kube_api_burst"
+        }
+      ]
+    },
+    {
+      "name": "__deployment_resultsConfig_api_kubeApiQps",
+      "extractors": [
+        {
+          "jsonpath": "$.deployment.results_config.api.qbt_config.kube_api_qps"
+        }
+      ]
+    },
+    {
+      "name": "__deployment_resultsConfig_api_qbtEnabled",
+      "extractors": [
+        {
+          "jsonpath": "$.deployment.results_config.api.qbt_config.qbt_enabled"
+        }
+      ]
+    },
+    {
+      "name": "__deployment_resultsConfig_watcher_haEnabled",
+      "extractors": [
+        {
+          "jsonpath": "$.deployment.results_config.watcher.ha_config.ha_enabled"
+        }
+      ]
+    },
+    {
+      "name": "__deployment_resultsConfig_watcher_haReplicas",
+      "extractors": [
+        {
+          "jsonpath": "$.deployment.results_config.watcher.ha_config.ha_replicas"
+        }
+      ]
+    },
+    {
+      "name": "__deployment_resultsConfig_watcher_kubeApiBurst",
+      "extractors": [
+        {
+          "jsonpath": "$.deployment.results_config.watcher.qbt_config.kube_api_burst"
+        }
+      ]
+    },
+    {
+      "name": "__deployment_resultsConfig_watcher_kubeApiQps",
+      "extractors": [
+        {
+          "jsonpath": "$.deployment.results_config.watcher.qbt_config.kube_api_qps"
+        }
+      ]
+    },
+    {
+      "name": "__deployment_resultsConfig_watcher_qbtEnabled",
+      "extractors": [
+        {
+          "jsonpath": "$.deployment.results_config.watcher.qbt_config.qbt_enabled"
+        }
+      ]
+    },
+    {
+      "name": "__deployment_resultsConfig_watcher_threadsPerController",
+      "extractors": [
+        {
+          "jsonpath": "$.deployment.results_config.watcher.qbt_config.threads_per_controller"
+        }
+      ]
+    },
+    {
       "name": "__deployment_version",
       "extractors": [
         {
