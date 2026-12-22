@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download one Prow artifact and store its labels and Dashboard result.
+"""Discover Prow jobs or store one benchmark artifact.
 
 compute_labels.py reads a local schema, and labels_to_postgresql.py writes the
 existing data table. Neither tool needs a Horreum API or token.
@@ -12,17 +12,24 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
 
 import requests
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 LABEL_SCHEMA = ROOT / "config" / "benchmark-label-schema.json"
 SCHEMA_URI = json.loads(LABEL_SCHEMA.read_text())["uri"]
 CHECK_LABEL = "__metadata_env_SUBJOB_BUILD_ID"
+JOB_PREFIX = "periodic-ci-openshift-pipelines-performance-main-"
+PERIODICS_URL = (
+    "https://raw.githubusercontent.com/openshift/release/main/"
+    "ci-operator/jobs/openshift-pipelines/performance/"
+    "openshift-pipelines-performance-main-periodics.yaml"
+)
 
 # Preserve IDs used by the existing reports and Grafana queries.
 PIPELINES = {
@@ -38,6 +45,12 @@ CHAINS = {
     "-qbt": (429, "qbt", "qbt"),
     "-ha-10-qbt": (430, "ha-10-qbt", "ha_qbt"),
 }
+RESULTS = {
+    "": (425, "standard", "standard"),
+    "-ha": (439, "ha", "ha"),
+    "-qbt": (440, "qbt", "qbt"),
+    "-ha-qbt": (441, "ha-qbt", "ha_qbt"),
+}
 RESOLVERS = {
     "-gr": (437, "standard", "git-resolver"),
     "-br": (437, "standard", "bundle-resolver"),
@@ -49,16 +62,18 @@ RESOLVERS = {
 }
 
 
-def job_metadata(prow_run: str) -> tuple[int, str, str, Optional[str], str]:
+def job_metadata(prow_run: str) -> tuple[int, str, str, str | None, str]:
     """Return test ID, family, variant, resolver type, and expected test name."""
-    if re.fullmatch(r"tkn-res-downstream-(?:nightly|pipelines1-\d+)", prow_run):
-        return 425, "results", "standard", None, "Results Performance test-standard"
+    results = re.fullmatch(r"tkn-res-downstream-(?:nightly|pipelines[0-9]+-[0-9]+)(.*)", prow_run)
+    if results and results[1] in RESULTS:
+        test_id, variant, name_suffix = RESULTS[results[1]]
+        return test_id, "results", variant, None, f"Results Performance test-{name_suffix}"
 
     prefix = "max-concurrency-downstream-"
     if not prow_run.startswith(prefix):
         raise ValueError(f"Unknown Prow run: {prow_run}")
     run = prow_run[len(prefix):]
-    match = re.fullmatch(r"(?:nightly|(?:pipelines)?1-\d+)(-sign-tkn-bb)?(.*)", run)
+    match = re.fullmatch(r"(?:nightly|(?:pipelines)?[0-9]+-[0-9]+)(-sign-tkn-bb)?(.*)", run)
     if not match:
         raise ValueError(f"Unknown Prow run: {prow_run}")
     chain, suffix = match.groups()
@@ -77,6 +92,46 @@ def job_metadata(prow_run: str) -> tuple[int, str, str, Optional[str], str]:
     except KeyError as exc:
         raise ValueError(f"Unknown Prow variant: {prow_run}") from exc
     return test_id, "pipelines", variant, None, f"Scaling Pipelines test-{name_suffix}"
+
+
+def discover_jobs(periodics_yaml: str) -> list[str]:
+    """Return the run names for configured periodics supported by the worker."""
+    config = yaml.safe_load(periodics_yaml)
+    if not isinstance(config, dict) or not isinstance(config.get("periodics"), list):
+        raise ValueError("Expected a Prow config with a periodics list")
+
+    run_names = set()
+    for job in config["periodics"]:
+        if not isinstance(job, dict) or not isinstance(job.get("name"), str):
+            raise ValueError("Expected each periodic job to have a name")
+        name = job["name"]
+        if not name.startswith(JOB_PREFIX):
+            continue
+        run_name = name[len(JOB_PREFIX):]
+        try:
+            job_metadata(run_name)
+        except ValueError:
+            continue
+        run_names.add(run_name)
+
+    if not run_names:
+        raise ValueError("No supported Prow performance jobs found")
+    return sorted(run_names)
+
+
+def list_jobs() -> None:
+    periodics_file = os.environ.get("PROW_PERIODICS_FILE")
+    try:
+        if periodics_file:
+            periodics_yaml = Path(periodics_file).read_text(encoding="utf-8")
+        else:
+            response = requests.get(PERIODICS_URL, timeout=30)
+            response.raise_for_status()
+            periodics_yaml = response.text
+        for run_name in discover_jobs(periodics_yaml):
+            print(f"{JOB_PREFIX}{run_name}\t{run_name}")
+    except (OSError, ValueError, requests.RequestException, yaml.YAMLError) as exc:
+        sys.exit(f"Could not discover Prow jobs from {periodics_file or PERIODICS_URL}: {exc}")
 
 
 def prepare(document: dict, prow_run: str, prow_job: str, job_run_id: str, subjob: str):
@@ -142,6 +197,35 @@ def connection_args() -> list[str]:
     args = [item for flag, env in keys.items() for item in (flag, os.environ[env])]
     args += ["--postgresql-port", os.environ.get("POSTGRES_PIPELINE_DB_PORT", "5432")]
     return args
+
+
+def already_stored(test_id: int, subjob_id: str) -> bool:
+    """Return True when this artifact is already in the data table.
+
+    labels_to_postgresql.py rejects duplicates anyway, but only after the mirror
+    has recomputed every label. Most artifacts in a Prow listing are already
+    stored, so checking first skips that work.
+    """
+    import psycopg2
+
+    connection_args()  # validate the environment the same way the insert does
+    connection = psycopg2.connect(
+        host=os.environ["POSTGRES_PIPELINE_DB_HOST"],
+        port=os.environ.get("POSTGRES_PIPELINE_DB_PORT", "5432"),
+        user=os.environ["POSTGRES_PIPELINE_DB_USER"],
+        dbname=os.environ["POSTGRES_PIPELINE_DB_NAME"],
+        password=os.environ["POSTGRES_PIPELINE_DB_PASSWORD"],
+    )
+    try:
+        connection.set_session(readonly=True, autocommit=True)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT 1 FROM data WHERE horreum_testid = %s AND label_values->>%s = %s LIMIT 1",
+                (test_id, CHECK_LABEL, subjob_id),
+            )
+            return cursor.fetchone() is not None
+    finally:
+        connection.close()
 
 
 def load_labels(labels_file: Path, mirror_dir: Path, test_id: int, run_id: int,
@@ -221,7 +305,20 @@ def dashboard_command(file: Path, base_url: str) -> list[str]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ["list-jobs"]:
+        parser = argparse.ArgumentParser(
+            prog=f"{Path(sys.argv[0]).name} list-jobs",
+            description="List supported Prow jobs from the generated periodics config.",
+            epilog="Set PROW_PERIODICS_FILE to use a local copy of the config.",
+        )
+        parser.parse_args(sys.argv[2:])
+        list_jobs()
+        return
+
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Run %(prog)s list-jobs to list the configured benchmark jobs.",
+    )
     parser.add_argument("--prow-logs-url", required=True)
     parser.add_argument("--prow-run", required=True)
     parser.add_argument("--prow-job", required=True)
@@ -261,6 +358,14 @@ def main() -> None:
     document = enrich(document, args.subjob)
     if document is None:
         return
+
+    # Most artifacts in a Prow listing were stored by an earlier run. Skip those
+    # before the mirror recomputes their labels, which dominates the runtime.
+    if not args.dry_run:
+        stored_id = document["metadata"]["env"]["SUBJOB_BUILD_ID"]
+        if already_stored(job_metadata(args.prow_run)[0], stored_id):
+            print(f"Already stored: {args.prow_run} {stored_id}")
+            return
 
     source, test_id, run_id, dataset_id, started = prepare(
         document, args.prow_run, args.prow_job, args.job_run_id, args.subjob

@@ -17,7 +17,22 @@ TEST_NAMESPACE="${TEST_NAMESPACE:-1}"
 
 horreum_test_name() {
     if [[ "${INSTALL_RESULTS:-false}" == "true" ]]; then
-        echo "Results Performance test-standard"
+        local results_variants=()
+        # Compare numerically, the way capture_ha_qbt_config does, so the test
+        # name cannot disagree with the stored ha_enabled label.
+        if (( ${DEPLOYMENT_RESULTS_WATCHER_HA_REPLICAS:-0} > 0 ||
+              ${DEPLOYMENT_RESULTS_API_HA_REPLICAS:-0} > 0 )); then
+            results_variants+=(ha)
+        fi
+        if [[ -n "${DEPLOYMENT_RESULTS_WATCHER_KUBE_API_QPS:-}" ||
+              -n "${DEPLOYMENT_RESULTS_WATCHER_KUBE_API_BURST:-}" ||
+              -n "${DEPLOYMENT_RESULTS_WATCHER_THREADINESS:-}" ||
+              -n "${DEPLOYMENT_RESULTS_API_KUBE_API_QPS:-}" ||
+              -n "${DEPLOYMENT_RESULTS_API_KUBE_API_BURST:-}" ]]; then
+            results_variants+=(qbt)
+        fi
+        local IFS=_
+        echo "Results Performance test-${results_variants[*]:-standard}"
         return
     fi
 

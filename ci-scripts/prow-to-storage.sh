@@ -10,18 +10,10 @@ set -euo pipefail
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 
-PROW_JOB_PREFIX="periodic-ci-openshift-pipelines-performance-main-"
 PROW_GCSWEB_HOST="${PROW_GCSWEB_HOST:-https://gcsweb-ci.apps.ci.l2s4.p1.openshiftapps.com}"
 PROW_LOGS_URL="${PROW_GCSWEB_HOST%/}/gcs/test-platform-results-public/logs"
 
 DRY_RUN="${DRY_RUN:-false}"
-
-_MIN_VER=22
-_MAX_VER=24
-
-_PIPELINES_SUFFIXES=("" "-ha-10" "-ha-10-state" "-qbt" "-ha-10-qbt")
-_CHAINS_SUFFIXES=("" "-ha-10" "-qbt" "-ha-10-qbt")
-_RESOLVER_SUFFIXES=("-gr" "-br" "-cr" "-gr-ha-10" "-br-ha-10" "-cr-ha-10" "-cr-ha-10-cache")
 
 # ── Mirror checkout ───────────────────────────────────────────────────────────
 
@@ -51,34 +43,6 @@ prow_subjob_list() {
         done
 }
 
-# Build the list of Prow job names: one nightly + one per version in
-# [min, max], each crossed with every variant suffix.
-#
-# $1 - base prefix    (e.g. "max-concurrency-downstream-")
-# $2 - tag            (e.g. "" or "-sign-tkn-bb")
-# $3 - version prefix (e.g. "pipelines1-" or "1-")
-# $4 - min version    $5 - max version
-# $6... - variant suffixes (optional; defaults to the standard variant)
-register_prow_jobs() {
-    local prefix="$1" tag="$2" ver_prefix="$3"
-    local min_ver="$4" max_ver="$5"
-    shift 5
-    local suffixes=("$@")
-    if (( ${#suffixes[@]} == 0 )); then
-        suffixes=("")
-    fi
-
-    local sfx pv
-    for sfx in "${suffixes[@]}"; do
-        PROW_JOBS+=("${prefix}nightly${tag}${sfx}")
-    done
-    for ((pv = min_ver; pv <= max_ver; pv++)); do
-        for sfx in "${suffixes[@]}"; do
-            PROW_JOBS+=("${prefix}${ver_prefix}${pv}${tag}${sfx}")
-        done
-    done
-}
-
 # Map a job name to its artifact directory within the Prow run.
 artifact_path_for() {
     case "$1" in
@@ -105,13 +69,11 @@ process_artifact() {
     fi
 }
 
-# Iterate all registered jobs: list Prow runs, download artifacts, upload.
+# Iterate discovered jobs: list Prow runs, download artifacts, upload.
 process_prow_jobs() {
-    local prow_run
-    for prow_run in "${PROW_JOBS[@]}"; do
-        local job_path prow_job
+    local prow_job prow_run job_path
+    while IFS=$'\t' read -r -u 3 prow_job prow_run; do
         job_path="$(artifact_path_for "$prow_run")"
-        prow_job="${PROW_JOB_PREFIX}${prow_run}"
         log "Processing: $prow_run"
 
         local run_ids run_id subjobs subjob
@@ -135,24 +97,12 @@ process_prow_jobs() {
                 done
             fi
         done
-    done
+    done 3<<< "$1"
 }
-
-# ── Job Registration ──────────────────────────────────────────────────────────
-#
-# Pipelines:  nightly + 1.{22..24}, each × 5 variants
-# Chains:     nightly + 1.{22..24}, each × 4 variants (no statefulSets)
-# Results:    nightly + 1.{22..24}, no variants
-# Resolvers:  nightly + 1.{22..24}, each × 3 types (gr, br, cr) × standard + HA-10; cluster-resolver also has HA-10-cache
-
-PROW_JOBS=()
-register_prow_jobs "max-concurrency-downstream-" ""             "pipelines1-" $_MIN_VER $_MAX_VER "${_PIPELINES_SUFFIXES[@]}"
-register_prow_jobs "max-concurrency-downstream-" "-sign-tkn-bb" "1-"          $_MIN_VER $_MAX_VER "${_CHAINS_SUFFIXES[@]}"
-register_prow_jobs "tkn-res-downstream-"         ""             "pipelines1-" $_MIN_VER $_MAX_VER
-register_prow_jobs "max-concurrency-downstream-" ""             "1-"          $_MIN_VER $_MAX_VER "${_RESOLVER_SUFFIXES[@]}"
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
+prow_jobs="$(python3 ci-scripts/prow-to-storage.py list-jobs)"
 errors=0
 
 if [[ "$DRY_RUN" != true ]]; then
@@ -160,7 +110,7 @@ if [[ "$DRY_RUN" != true ]]; then
     trap 'rm -f "$alert_manifest"' EXIT
 fi
 
-process_prow_jobs
+process_prow_jobs "$prow_jobs"
 
 if [[ "$DRY_RUN" != true ]]; then
     if ! python3 ci-scripts/check-prow-alerts.py \
