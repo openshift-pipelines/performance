@@ -50,6 +50,14 @@ RESULTS = {
     "-ha": (439, "ha", "ha"),
     "-qbt": (440, "qbt", "qbt"),
     "-ha-qbt": (441, "ha-qbt", "ha_qbt"),
+    # Auth shares its topology's existing test ID rather than minting a new
+    # one per combination: it's a deployment-config toggle, not a new
+    # topology. fingerprintLabels (tools/horreum/results/standard.yaml, used
+    # by all four IDs) keeps auth-on and auth-off history apart within each.
+    "-auth": (425, "auth", "auth"),
+    "-ha-auth": (439, "ha-auth", "ha_auth"),
+    "-qbt-auth": (440, "qbt-auth", "qbt_auth"),
+    "-ha-qbt-auth": (441, "ha-qbt-auth", "ha_qbt_auth"),
 }
 RESOLVERS = {
     "-gr": (437, "standard", "git-resolver"),

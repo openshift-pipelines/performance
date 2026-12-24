@@ -118,6 +118,13 @@ case "$results_api_auth_disable" in
     ""|true|false) ;;
     *) fatal "DEPLOYMENT_RESULTS_API_AUTH_DISABLE must be true or false" ;;
 esac
+# Empty preserves the product default (AUTH_CACHE_ENABLED=false, i.e. no caching).
+# Only meaningful alongside auth; harmless but pointless when auth is disabled.
+results_api_auth_cache_enabled="${DEPLOYMENT_RESULTS_API_AUTH_CACHE_ENABLED:-}"
+case "$results_api_auth_cache_enabled" in
+    ""|true|false) ;;
+    *) fatal "DEPLOYMENT_RESULTS_API_AUTH_CACHE_ENABLED must be true or false" ;;
+esac
 if [ "$INSTALL_RESULTS" == "true" ] && [ -n "${DEPLOYMENT_RESULTS_API_DISABLE_STORING_INCOMPLETE_RUNS:-}" ]; then
     fatal "DEPLOYMENT_RESULTS_API_DISABLE_STORING_INCOMPLETE_RUNS is a watcher setting; use DEPLOYMENT_RESULTS_WATCHER_DISABLE_STORING_INCOMPLETE_RUNS"
 fi
@@ -1125,12 +1132,14 @@ EOF
     fi
 
     # A fresh baseline keeps the Results API performance defaults unless requested.
+    # AUTH_CACHE_ENABLED has no CR-native field (unlike auth_disable below), so it
+    # always goes through this env-override path, for both downstream and upstream.
     results_api_tuning_requested=false
-    if [ -n "$results_api_kube_api_qps" ] || [ -n "$results_api_kube_api_burst" ] || [ -n "$results_api_ha_replicas" ] || [ -n "$results_api_loki_labels" ]; then
+    if [ -n "$results_api_kube_api_qps" ] || [ -n "$results_api_kube_api_burst" ] || [ -n "$results_api_ha_replicas" ] || [ -n "$results_api_loki_labels" ] || [ -n "$results_api_auth_cache_enabled" ]; then
         results_api_tuning_requested=true
     fi
     if [ "$results_api_tuning_requested" == "true" ] || [ -n "$results_api_auth_disable" ]; then
-        info "Configure Results API: replicas=${results_api_ha_replicas:-default}, QPS=${results_api_kube_api_qps:-default}, burst=${results_api_kube_api_burst:-default}, AUTH_DISABLE=${results_api_auth_disable:-unchanged}"
+        info "Configure Results API: replicas=${results_api_ha_replicas:-default}, QPS=${results_api_kube_api_qps:-default}, burst=${results_api_kube_api_burst:-default}, AUTH_DISABLE=${results_api_auth_disable:-unchanged}, AUTH_CACHE_ENABLED=${results_api_auth_cache_enabled:-unchanged}"
         if [ "$DEPLOYMENT_TYPE_RESULTS" == "downstream" ] && [ "$results_api_tuning_requested" == "true" ]; then
             if [ "$DEPLOYMENT_VERSION" == "1.15" ] || { [ "$DEPLOYMENT_VERSION" != "nightly" ] && [ "$DEPLOYMENT_VERSION" != "custom" ] && ! version_gte "$DEPLOYMENT_VERSION" "1.18"; }; then
                 results_api_resource="TektonResult/result"
@@ -1142,12 +1151,14 @@ EOF
             results_api_patch=$(kubectl get "$results_api_resource" -n "$TEKTON_RESULTS_NS" -o json | jq -c --argjson path "$results_api_deploy_path" \
                 --arg qps "$results_api_kube_api_qps" --arg burst "$results_api_kube_api_burst" \
                 --arg replicas "$results_api_ha_replicas" \
-                --arg loki_labels "$results_api_loki_labels" '
+                --arg loki_labels "$results_api_loki_labels" \
+                --arg auth_cache "$results_api_auth_cache_enabled" '
                 (getpath($path).template.spec.containers // []) as $containers
                 | (if $replicas != "" then {replicas: ($replicas | tonumber)} else {} end) as $base
                 | [if $qps != "" then {name:"K8S_QPS",value:$qps} else empty end,
                    if $burst != "" then {name:"K8S_BURST",value:$burst} else empty end,
-                   if $loki_labels != "" then {name:"LOGGING_PLUGIN_STATIC_LABELS",value:$loki_labels} else empty end] as $env
+                   if $loki_labels != "" then {name:"LOGGING_PLUGIN_STATIC_LABELS",value:$loki_labels} else empty end,
+                   if $auth_cache != "" then {name:"AUTH_CACHE_ENABLED",value:$auth_cache} else empty end] as $env
                 | ([$containers[] | select(.name == "api")][0] // {name:"api"}) as $api
                 | ($api + {env: ([$api.env[]? | select(.name as $name | all($env[]; .name != $name))] + $env)}) as $api
                 | (if ($env | length) > 0 then $base + {template:{spec:{containers:([$containers[] | select(.name != "api")] + [$api])}}} else $base end) as $spec
@@ -1158,9 +1169,10 @@ EOF
             if [ -n "$results_api_ha_replicas" ]; then
                 kubectl scale deployment/tekton-results-api -n "$TEKTON_RESULTS_NS" --replicas="$results_api_ha_replicas"
             fi
-            if [ -n "$results_api_kube_api_qps" ] || [ -n "$results_api_kube_api_burst" ] || [ -n "$results_api_auth_disable" ]; then
+            if [ -n "$results_api_kube_api_qps" ] || [ -n "$results_api_kube_api_burst" ] || [ -n "$results_api_auth_disable" ] || [ -n "$results_api_auth_cache_enabled" ]; then
                 results_api_env_args=()
                 [ -z "$results_api_auth_disable" ] || results_api_env_args+=("AUTH_DISABLE=$results_api_auth_disable")
+                [ -z "$results_api_auth_cache_enabled" ] || results_api_env_args+=("AUTH_CACHE_ENABLED=$results_api_auth_cache_enabled")
                 [ -z "$results_api_kube_api_qps" ] || results_api_env_args+=("K8S_QPS=$results_api_kube_api_qps")
                 [ -z "$results_api_kube_api_burst" ] || results_api_env_args+=("K8S_BURST=$results_api_kube_api_burst")
                 kubectl set env deployment/tekton-results-api -n "$TEKTON_RESULTS_NS" --containers=api "${results_api_env_args[@]}"
@@ -1192,13 +1204,15 @@ EOF
             if kubectl get deployment/tekton-results-api -n "$TEKTON_RESULTS_NS" -o json | \
                 jq -e --arg qps "$results_api_kube_api_qps" --arg burst "$results_api_kube_api_burst" \
                     --arg replicas "$results_api_ha_replicas" --arg auth_disable "$results_api_auth_env" \
-                    --arg loki_labels "$results_api_loki_labels" '
+                    --arg loki_labels "$results_api_loki_labels" \
+                    --arg auth_cache "$results_api_auth_cache_enabled" '
                     (.spec.replicas | tostring) as $have_replicas
                     | [.spec.template.spec.containers[] | select(.name == "api") | .env[]?] as $env
                     | ($replicas == "" or $have_replicas == $replicas)
                     and ($qps == "" or any($env[]; .name == "K8S_QPS" and .value == $qps))
                     and ($burst == "" or any($env[]; .name == "K8S_BURST" and .value == $burst))
                     and ($auth_disable == "" or any($env[]; .name == "AUTH_DISABLE" and .value == $auth_disable))
+                    and ($auth_cache == "" or any($env[]; .name == "AUTH_CACHE_ENABLED" and .value == $auth_cache))
                     and ($loki_labels == "" or any($env[]; .name == "LOGGING_PLUGIN_STATIC_LABELS" and .value == $loki_labels))' >/dev/null 2>&1; then
                 results_api_applied=true
                 break

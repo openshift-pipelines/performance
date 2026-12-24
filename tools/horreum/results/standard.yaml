@@ -112,3 +112,7 @@ test:
     - deployment_version
     - parameters_test_concurrent
     - metadata_env_TEST_SCENARIO
+    # Test ID 425 now also carries the "-auth" variant (same workload,
+    # auth enabled). Fingerprint on it so alerting never compares an
+    # auth-enabled run against the auth-disabled history, or vice versa.
+    - deployment_resultsConfig_api_authEnabled
