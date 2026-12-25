@@ -269,6 +269,8 @@ capture_ha_qbt_config() {
         --arg api_replicas "${DEPLOYMENT_RESULTS_API_HA_REPLICAS:-0}" \
         --arg api_qps "${DEPLOYMENT_RESULTS_API_KUBE_API_QPS:-}" \
         --arg api_burst "${DEPLOYMENT_RESULTS_API_KUBE_API_BURST:-}" \
+        --arg api_auth_disable "${DEPLOYMENT_RESULTS_API_AUTH_DISABLE:-}" \
+        --arg api_auth_cache_enabled "${DEPLOYMENT_RESULTS_API_AUTH_CACHE_ENABLED:-}" \
         --arg resolver_cache_mode "${DEPLOYMENT_RESOLVERS_CACHE_MODE:-}" \
         --arg ocp_version "${OCP_VERSION:-$(oc get clusterversion version -o jsonpath='{.status.desired.version}' 2>/dev/null | cut -d. -f1,2)}" \
         'def number_or_null: if . == "" then null else tonumber end;
@@ -294,7 +296,11 @@ capture_ha_qbt_config() {
                     # The API server is always a Deployment and has no
                     # threadiness setting, so drop the key rather than store null.
                     api: (component_config($api_replicas; "deployments"; $api_qps; $api_burst; "")
-                          | del(.qbt_config.threads_per_controller))
+                          | del(.qbt_config.threads_per_controller)
+                          | .auth_config = {
+                                auth_enabled: ($api_auth_disable == "false"),
+                                auth_cache_enabled: ($api_auth_cache_enabled == "true")
+                            })
                 } as $results |
                 {
                     results_config: $results,

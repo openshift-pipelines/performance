@@ -92,6 +92,22 @@
       ]
     },
     {
+      "name": "__deployment_resultsConfig_api_authCacheEnabled",
+      "extractors": [
+        {
+          "jsonpath": "$.deployment.results_config.api.auth_config.auth_cache_enabled"
+        }
+      ]
+    },
+    {
+      "name": "__deployment_resultsConfig_api_authEnabled",
+      "extractors": [
+        {
+          "jsonpath": "$.deployment.results_config.api.auth_config.auth_enabled"
+        }
+      ]
+    },
+    {
       "name": "__deployment_resultsConfig_api_haEnabled",
       "extractors": [
         {

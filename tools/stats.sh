@@ -31,6 +31,9 @@ horreum_test_name() {
               -n "${DEPLOYMENT_RESULTS_API_KUBE_API_BURST:-}" ]]; then
             results_variants+=(qbt)
         fi
+        if [[ "${DEPLOYMENT_RESULTS_API_AUTH_DISABLE:-}" == "false" ]]; then
+            results_variants+=(auth)
+        fi
         local IFS=_
         echo "Results Performance test-${results_variants[*]:-standard}"
         return
